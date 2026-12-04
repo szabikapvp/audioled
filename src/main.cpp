@@ -1,11 +1,12 @@
-// Microphone test: the LED strip works as a sound-level meter.
-// Louder sound = more LEDs, green -> yellow -> red, with a white peak dot
-// that falls slowly. The level is also printed to the serial monitor.
+// Sound visualizer: a short bar of LEDs moves right as the sound gets louder,
+// and its colour follows the loudest frequency: red for deep sounds, green for high ones.
+// The level and frequency are also printed to the serial monitor.
 
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 #include <ESP_I2S.h>
 #include <math.h>
+#include <esp_dsp.h>
 #include <driver/gpio.h>
 
 // 1 = print a diagnosis of the mic signal on both channels instead of running the meter
@@ -13,7 +14,7 @@
 
 // LED strip (data goes through the 74HCT125)
 #define LED_PIN     16
-#define NUM_LEDS    30
+#define NUM_LEDS    60
 #define BRIGHTNESS  40
 
 // INMP441 microphone
@@ -22,11 +23,23 @@
 #define MIC_SD      6    // sound data from the mic
 
 #define SAMPLE_RATE 16000
-#define BLOCK       256  // samples per reading (16 ms of sound)
+#define BLOCK       512  // samples per reading (32 ms of sound, 31 Hz per FFT bin)
 
 // Meter tuning
 const float GATE_DB  = 4.0f;   // ignore sound this close to the room's background noise
-const float RANGE_DB = 40.0f;  // dB above the gate that fills the whole strip
+const float RANGE_DB = 40.0f;  // dB above the gate that moves the bar to the right end
+
+// Visualizer look
+const int      DOT_WIDTH   = 5;         // LEDs lit at once
+const uint16_t LOW_HUE     = 0;         // colour for MIN_FREQ (NeoPixel hue: 0 = red)
+const uint16_t HIGH_HUE    = 21845;     // colour for MAX_FREQ (21845 = green)
+const float    MIN_FREQ    = 80.0f;     // Hz (and below) shown as LOW_HUE
+const float    MAX_FREQ    = 4000.0f;   // Hz (and above) shown as HIGH_HUE
+// Smoothing: 0..1 per reading (32 ms), lower = calmer but slower to react
+const float    SPECTRUM_SMOOTH = 0.5f; // how fast the averaged spectrum follows the sound
+const float    COLOR_SMOOTH    = 0.5f;  // how fast the colour follows a new pitch
+const float    VOL_ATTACK      = 0.5f;  // how fast the bar moves right when it gets louder
+const float    VOL_RELEASE     = 0.03f; // how fast it falls back when it gets quieter
 
 // INMP441 datasheet: 24-bit samples, -26 dBFS at 94 dB SPL
 const float FULL_SCALE    = 8388608.0f;
@@ -38,15 +51,42 @@ I2SClass i2s;
 int32_t samples[BLOCK];
 
 float noiseFloor = 60.0f;  // learned background level, in dB
-float shown = 0;           // LEDs lit (smoothed)
-float peak = 0;            // position of the falling peak dot
+float level = 0;           // volume 0..1 (smoothed)
+float pitch = 0;           // frequency 0..1 between MIN_FREQ and MAX_FREQ (smoothed)
+float fft[BLOCK * 2] __attribute__((aligned(16)));  // complex pairs: re, im
+float window[BLOCK] __attribute__((aligned(16)));
+float spectrum[BLOCK / 2];  // power per FFT bin, averaged over recent readings
 uint32_t lastPrint = 0;
 uint32_t lastWarn = 0;
 
-uint32_t meterColor(int i) {
-    // Hue 21845 = green, 0 = red on the NeoPixel colour wheel
-    uint16_t hue = 21845 - (uint32_t)21845 * i / (NUM_LEDS - 1);
-    return strip.gamma32(strip.ColorHSV(hue));
+// Loudest frequency between MIN_FREQ and MAX_FREQ in this block, in Hz
+float dominantFrequency(int n, float mean) {
+    for (int i = 0; i < BLOCK; i++) {
+        fft[2 * i]     = i < n ? ((samples[i] >> 8) - mean) * window[i] : 0;
+        fft[2 * i + 1] = 0;
+    }
+    dsps_fft2r_fc32(fft, BLOCK);
+    dsps_bit_rev_fc32(fft, BLOCK);
+
+    // Average over time so the peak doesn't flip between harmonics every reading
+    for (int k = 0; k < BLOCK / 2; k++) {
+        float p = fft[2 * k] * fft[2 * k] + fft[2 * k + 1] * fft[2 * k + 1];
+        spectrum[k] += (p - spectrum[k]) * SPECTRUM_SMOOTH;
+    }
+    auto power = [](int k) { return spectrum[k]; };
+    const float binHz = (float)SAMPLE_RATE / BLOCK;
+    int lo = max(1, (int)(MIN_FREQ / binHz));
+    int hi = min(BLOCK / 2 - 2, (int)(MAX_FREQ / binHz) + 1);
+    int best = lo;
+    for (int k = lo + 1; k <= hi; k++) {
+        if (power(k) > power(best)) best = k;
+    }
+
+    // Fit a parabola through the peak and its neighbours for a finer answer than one bin
+    float a = power(best - 1), b = power(best), c = power(best + 1);
+    float d = a - 2 * b + c;
+    float shift = d != 0 ? constrain(0.5f * (a - c) / d, -0.5f, 0.5f) : 0;
+    return (best + shift) * binHz;
 }
 
 void setup() {
@@ -76,8 +116,10 @@ void setup() {
 #endif
     // Datasheet recommends a pull-down on SD: when the mic isn't talking, the line reads 0
     gpio_pulldown_en((gpio_num_t)MIC_SD);
+    ok = ok && dsps_fft2r_init_fc32(NULL, BLOCK) == ESP_OK;
+    dsps_wind_hann_f32(window, BLOCK);
     if (!ok) {
-        Serial.println("ERROR: could not start I2S for the microphone.");
+        Serial.println("ERROR: could not start I2S for the microphone, or the FFT.");
         while (true) {  // blink the first LED red
             strip.setPixelColor(0, strip.Color(255, 0, 0));
             strip.show();
@@ -165,21 +207,25 @@ void loop() {
     // The INMP441 can't hear below about 33 dB, so a lower "room" level means bad data
     noiseFloor = fmaxf(noiseFloor, 30.0f);
 
-    float target = (db - noiseFloor - GATE_DB) / RANGE_DB * NUM_LEDS;
-    target = constrain(target, 0.0f, (float)NUM_LEDS);
+    // Volume -> position: 0 at the gate, 1 at RANGE_DB above it
+    float target = constrain((db - noiseFloor - GATE_DB) / RANGE_DB, 0.0f, 1.0f);
+    level += (target - level) * (target > level ? VOL_ATTACK : VOL_RELEASE);
 
-    // Jump up instantly, fall back gently
-    if (target > shown) shown = target;
-    else                shown = fmaxf(shown - 0.4f, 0.0f);
-    if (shown > peak)   peak = shown;
-    else                peak = fmaxf(peak - 0.08f, 0.0f);
+    // Frequency -> colour, on a log scale so each octave gets the same share of the hues.
+    // Only follow real sound, so room noise doesn't change the colour.
+    float freq = 0;
+    if (target > 0) {
+        freq = dominantFrequency(n, mean);
+        float t = logf(freq / MIN_FREQ) / logf(MAX_FREQ / MIN_FREQ);
+        pitch += (constrain(t, 0.0f, 1.0f) - pitch) * COLOR_SMOOTH;
+    }
+    uint16_t hue = LOW_HUE + (HIGH_HUE - LOW_HUE) * pitch;
 
-    int lit = (int)shown;
-    int peakLed = (int)peak;
+    // Keep the whole bar on the strip at both ends; switch it off once the sound has died away
+    int first = constrain((int)lroundf(level * (NUM_LEDS - 1)) - DOT_WIDTH / 2, 0, NUM_LEDS - DOT_WIDTH);
     strip.clear();
-    for (int i = 0; i < lit; i++) strip.setPixelColor(i, meterColor(i));
-    if (peak >= 1.0f && peakLed >= lit && peakLed < NUM_LEDS) {
-        strip.setPixelColor(peakLed, strip.Color(255, 255, 255));
+    if (level > 0.01f) {
+        for (int i = first; i < first + DOT_WIDTH; i++) strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(hue)));
     }
 
     if (allSame) {
@@ -196,10 +242,8 @@ void loop() {
 
     if (!allSame && millis() - lastPrint > 100) {
         lastPrint = millis();
-        char bar[NUM_LEDS + 1];
-        for (int i = 0; i < NUM_LEDS; i++) bar[i] = i < lit ? '#' : ' ';
-        bar[NUM_LEDS] = '\0';
-        Serial.printf("%5.1f dB   room %5.1f dB   |%s|\n", db, noiseFloor, bar);
+        Serial.printf("%5.1f dB   room %5.1f dB   %5.0f Hz   LED %2d   volume %3d%%\n",
+                      db, noiseFloor, freq, first + DOT_WIDTH / 2, (int)(level * 100));
     }
 }
 #endif
