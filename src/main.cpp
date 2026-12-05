@@ -1,6 +1,10 @@
-// Sound visualizer: a short bar of LEDs moves right as the sound gets louder,
-// and its colour follows the loudest frequency: LOW_RGB for deep sounds, HIGH_RGB for high ones.
-// The level and frequency are also printed to the serial monitor.
+// Sound visualizer with two modes, picked automatically:
+// - Piano mode: when a piano / MIDI keyboard is plugged into the ESP32's USB (OTG) port,
+//   each key you play lights its own LED (low keys left, high keys right), brighter when
+//   played harder, and fades like a piano note.
+// - Microphone mode: otherwise, a short bar of LEDs moves right as the sound gets louder,
+//   and its colour follows the loudest frequency: LOW_RGB for deep sounds, HIGH_RGB for high ones.
+// What's happening is also printed to the serial monitor.
 
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
@@ -8,6 +12,7 @@
 #include <math.h>
 #include <esp_dsp.h>
 #include <driver/gpio.h>
+#include "usb_midi.h"
 
 // 1 = print a diagnosis of the mic signal on both channels instead of running the meter
 #define MIC_DIAGNOSTIC 0
@@ -15,7 +20,7 @@
 // LED strip (data goes through the 74HCT125)
 #define LED_PIN     16
 #define NUM_LEDS    60
-#define BRIGHTNESS  210
+#define BRIGHTNESS  100
 
 // INMP441 microphone
 #define MIC_SCK     4    // clock from the ESP32
@@ -40,6 +45,14 @@ const float    SPECTRUM_SMOOTH = 0.5f; // how fast the averaged spectrum follows
 const float    COLOR_SMOOTH    = 0.5f;  // how fast the colour follows a new pitch
 const float    VOL_ATTACK      = 0.4f;  // how fast the bar moves right when it gets louder
 const float    VOL_RELEASE     = 0.1f; // how fast it falls back when it gets quieter
+
+// Piano mode (USB MIDI)
+const int   MIDI_LOWEST_NOTE  = 21;     // key shown on the first LED (21 = A0, lowest key of an 88-key piano)
+const int   MIDI_HIGHEST_NOTE = 108;    // key shown on the last LED (108 = C8, highest key)
+const float MIDI_MIN_GLOW     = 0.2f;   // brightness of the softest note (the hardest is 1.0)
+const float MIDI_HOLD_FADE    = 1.0f;   // seconds for a note to fade to about a third while its key is held down
+const float MIDI_PEDAL_FADE   = 2.0f;   // same, for a note kept sounding by the sustain pedal after the key is let go
+const float MIDI_RELEASE_FADE = 0.1f;  // same, after the key is let go
 
 // INMP441 datasheet: 24-bit samples, -26 dBFS at 94 dB SPL
 const float FULL_SCALE    = 8388608.0f;
@@ -90,6 +103,7 @@ float dominantFrequency(int n, float mean) {
 }
 
 void setup() {
+    Serial.setTxBufferSize(1024);  // so printing a big chord doesn't hold up the lights
     Serial.begin(115200);
     delay(1500);
 
@@ -136,7 +150,14 @@ void setup() {
         i2s.readBytes((char *)samples, sizeof(samples));
     }
 
-    Serial.println("--- Mic test started: talk, clap or play music near the mic ---");
+#if !MIC_DIAGNOSTIC
+    if (!midiBegin()) {
+        Serial.println("WARNING: could not start USB host, piano mode won't work. Using the mic only.");
+    }
+#endif
+
+    Serial.println("--- Started: talk, clap or play music near the mic, "
+                   "or plug a piano into the USB (OTG) port ---");
 }
 
 #if MIC_DIAGNOSTIC
@@ -179,7 +200,128 @@ void loop() {
     }
 }
 #else
+// ---------------- Piano mode (USB MIDI) ----------------
+
+float noteGlow[128];      // brightness of each key's light, 0..1
+bool  keyDown[128];       // key is pressed right now
+bool  noteSounding[128];  // key is pressed, or was let go while the sustain pedal is down
+bool  pedalDown = false;
+bool  usingMidi = false;
+uint32_t lastFrame = 0;
+
+void resetPiano() {
+    for (int n = 0; n < 128; n++) {
+        noteGlow[n] = 0;
+        keyDown[n] = false;
+        noteSounding[n] = false;
+    }
+    pedalDown = false;
+}
+
+int noteToLed(int note) {
+    float t = (float)(note - MIDI_LOWEST_NOTE) / (MIDI_HIGHEST_NOTE - MIDI_LOWEST_NOTE);
+    return constrain((int)lroundf(t * (NUM_LEDS - 1)), 0, NUM_LEDS - 1);
+}
+
+void printNote(int note, int velocity) {
+    static const char *names[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    Serial.printf("%-2s%d  velocity %3d  LED %2d\n", names[note % 12], note / 12 - 1, velocity, noteToLed(note));
+}
+
+void handleMidi(const MidiMessage &m) {
+    uint8_t type = m.status & 0xF0;  // ignore the channel: react to all of them
+    int note = m.data1 & 0x7F;
+    if (type == 0x90 && m.data2 > 0) {
+        // Key pressed: light it, brighter for harder playing
+        keyDown[note] = true;
+        noteSounding[note] = true;
+        noteGlow[note] = MIDI_MIN_GLOW + (1.0f - MIDI_MIN_GLOW) * m.data2 / 127.0f;
+        printNote(note, m.data2);
+    } else if (type == 0x80 || type == 0x90) {
+        // Key let go ("note on" with velocity 0 means the same). The pedal keeps it sounding.
+        keyDown[note] = false;
+        if (!pedalDown) noteSounding[note] = false;
+    } else if (type == 0xB0 && m.data1 == 64) {
+        // Sustain pedal: on release, notes whose keys are already up start fading quickly
+        pedalDown = m.data2 >= 64;
+        if (!pedalDown) {
+            for (int n = 0; n < 128; n++) noteSounding[n] = keyDown[n];
+        }
+    } else if (type == 0xB0 && (m.data1 == 120 || m.data1 == 123)) {
+        resetPiano();  // "all sound off" / "all notes off"
+    }
+}
+
+void pianoLoop() {
+    MidiMessage m;
+    while (midiRead(m)) handleMidi(m);
+
+    // Redraw about 100 times a second
+    uint32_t now = millis();
+    if (now - lastFrame < 10) {
+        delay(1);
+        return;
+    }
+    float dt = (now - lastFrame) / 1000.0f;
+    lastFrame = now;
+
+    // Fade every note; where several keys share an LED, the brightest one wins
+    float ledGlow[NUM_LEDS] = {};
+    for (int n = 0; n < 128; n++) {
+        if (noteGlow[n] <= 0) continue;
+        float fade = keyDown[n]      ? MIDI_HOLD_FADE
+                   : noteSounding[n] ? MIDI_PEDAL_FADE
+                                     : MIDI_RELEASE_FADE;
+        noteGlow[n] *= expf(-dt / fade);
+        if (noteGlow[n] < 0.01f) noteGlow[n] = 0;
+        int i = noteToLed(n);
+        ledGlow[i] = fmaxf(ledGlow[i], noteGlow[n]);
+    }
+
+    strip.clear();
+    for (int i = 0; i < NUM_LEDS; i++) {
+        if (ledGlow[i] <= 0) continue;
+        float t = (float)i / (NUM_LEDS - 1);  // colour goes from LOW_RGB (left) to HIGH_RGB (right)
+        uint8_t rgb[3];
+        for (int c = 0; c < 3; c++) {
+            rgb[c] = strip.gamma8(LOW_RGB[c] + (HIGH_RGB[c] - LOW_RGB[c]) * t) * ledGlow[i];
+        }
+        strip.setPixelColor(i, rgb[0], rgb[1], rgb[2]);
+    }
+    strip.show();
+}
+
+// ---------------- Picks the mode ----------------
+
+void micLoop();
+
 void loop() {
+    midiTask();
+
+    // Switch modes when a piano is plugged in or unplugged
+    if (midiConnected() != usingMidi) {
+        usingMidi = !usingMidi;
+        resetPiano();
+        strip.clear();
+        strip.show();
+        if (usingMidi) {
+            uint16_t vendor, product;
+            midiDeviceId(vendor, product);
+            Serial.printf("--- MIDI device connected (USB ID %04x:%04x): showing the keys you play ---\n",
+                          vendor, product);
+            lastFrame = millis();
+        } else {
+            Serial.println("--- MIDI device unplugged: back to the microphone ---");
+        }
+    }
+
+    if (usingMidi) pianoLoop();
+    else           micLoop();
+}
+
+// ---------------- Microphone mode ----------------
+
+void micLoop() {
     size_t got = i2s.readBytes((char *)samples, sizeof(samples));
     int n = got / sizeof(int32_t);
     if (n == 0) return;
