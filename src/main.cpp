@@ -1,5 +1,5 @@
 // Sound visualizer: a short bar of LEDs moves right as the sound gets louder,
-// and its colour follows the loudest frequency: red for deep sounds, green for high ones.
+// and its colour follows the loudest frequency: LOW_RGB for deep sounds, HIGH_RGB for high ones.
 // The level and frequency are also printed to the serial monitor.
 
 #include <Arduino.h>
@@ -15,7 +15,7 @@
 // LED strip (data goes through the 74HCT125)
 #define LED_PIN     16
 #define NUM_LEDS    60
-#define BRIGHTNESS  40
+#define BRIGHTNESS  210
 
 // INMP441 microphone
 #define MIC_SCK     4    // clock from the ESP32
@@ -27,19 +27,19 @@
 
 // Meter tuning
 const float GATE_DB  = 4.0f;   // ignore sound this close to the room's background noise
-const float RANGE_DB = 40.0f;  // dB above the gate that moves the bar to the right end
+const float RANGE_DB = 30.0f;  // dB above the gate that moves the bar to the right end
 
 // Visualizer look
 const int      DOT_WIDTH   = 5;         // LEDs lit at once
-const uint16_t LOW_HUE     = 0;         // colour for MIN_FREQ (NeoPixel hue: 0 = red)
-const uint16_t HIGH_HUE    = 21845;     // colour for MAX_FREQ (21845 = green)
+const uint8_t  LOW_RGB[3]  = {255, 255, 255};  // colour for MIN_FREQ (red, green, blue: 0..255 each)
+const uint8_t  HIGH_RGB[3] = {255, 255, 255};  // colour for MAX_FREQ
 const float    MIN_FREQ    = 80.0f;     // Hz (and below) shown as LOW_HUE
-const float    MAX_FREQ    = 4000.0f;   // Hz (and above) shown as HIGH_HUE
+const float    MAX_FREQ    = 1200.0f;   // Hz (and above) shown as HIGH_HUE
 // Smoothing: 0..1 per reading (32 ms), lower = calmer but slower to react
 const float    SPECTRUM_SMOOTH = 0.5f; // how fast the averaged spectrum follows the sound
 const float    COLOR_SMOOTH    = 0.5f;  // how fast the colour follows a new pitch
-const float    VOL_ATTACK      = 0.5f;  // how fast the bar moves right when it gets louder
-const float    VOL_RELEASE     = 0.03f; // how fast it falls back when it gets quieter
+const float    VOL_ATTACK      = 0.4f;  // how fast the bar moves right when it gets louder
+const float    VOL_RELEASE     = 0.1f; // how fast it falls back when it gets quieter
 
 // INMP441 datasheet: 24-bit samples, -26 dBFS at 94 dB SPL
 const float FULL_SCALE    = 8388608.0f;
@@ -219,13 +219,15 @@ void loop() {
         float t = logf(freq / MIN_FREQ) / logf(MAX_FREQ / MIN_FREQ);
         pitch += (constrain(t, 0.0f, 1.0f) - pitch) * COLOR_SMOOTH;
     }
-    uint16_t hue = LOW_HUE + (HIGH_HUE - LOW_HUE) * pitch;
+    uint8_t rgb[3];
+    for (int c = 0; c < 3; c++) rgb[c] = LOW_RGB[c] + (HIGH_RGB[c] - LOW_RGB[c]) * pitch;
+    uint32_t color = strip.gamma32(strip.Color(rgb[0], rgb[1], rgb[2]));
 
     // Keep the whole bar on the strip at both ends; switch it off once the sound has died away
     int first = constrain((int)lroundf(level * (NUM_LEDS - 1)) - DOT_WIDTH / 2, 0, NUM_LEDS - DOT_WIDTH);
     strip.clear();
     if (level > 0.01f) {
-        for (int i = first; i < first + DOT_WIDTH; i++) strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(hue)));
+        for (int i = first; i < first + DOT_WIDTH; i++) strip.setPixelColor(i, color);
     }
 
     if (allSame) {
